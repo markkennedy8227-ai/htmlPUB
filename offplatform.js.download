@@ -1,0 +1,150 @@
+(function(w,d){
+  "use strict";
+
+  var API_URL="https://new.leadpages.com";
+  var COOKIE_NAME="_lp_click";
+  var LS_KEY="_lp_attribution";
+  var COOKIE_DAYS=30;
+
+  // ── Storage helpers ──
+
+  function setCookie(name,val,days){
+    var d=new Date();
+    d.setTime(d.getTime()+(days*24*60*60*1000));
+    document.cookie=name+"="+encodeURIComponent(val)+";expires="+d.toUTCString()+";path=/;SameSite=Lax";
+  }
+
+  function getCookie(name){
+    var v=document.cookie.match("(^|;)\\s*"+name+"\\s*=\\s*([^;]+)");
+    return v?decodeURIComponent(v.pop()):"";
+  }
+
+  function setLS(key,val){
+    try{localStorage.setItem(key,val)}catch(e){}
+  }
+
+  function getLS(key){
+    try{return localStorage.getItem(key)||""}catch(e){return""}
+  }
+
+  // ── Read attribution params from URL ──
+
+  function readParams(){
+    var sp=new URLSearchParams(w.location.search);
+    var clickId=sp.get("lp_click_id");
+    if(!clickId)return null;
+    return{
+      clickId:clickId,
+      pageId:sp.get("lp_page_id")||"",
+      ts:sp.get("lp_ts")||"",
+      token:sp.get("lp_attribution_token")||""
+    };
+  }
+
+  // ── Persist attribution data ──
+
+  function persistAttribution(data){
+    var json=JSON.stringify(data);
+    setCookie(COOKIE_NAME,json,COOKIE_DAYS);
+    setLS(LS_KEY,json);
+  }
+
+  function getAttribution(){
+    var raw=getCookie(COOKIE_NAME)||getLS(LS_KEY);
+    if(!raw)return null;
+    try{return JSON.parse(raw)}catch(e){return null}
+  }
+
+  // ── Queue + config ──
+
+  var config={snippetKey:"",testMode:false};
+  var firedConversions={};
+  var queue=w.lpTrack&&w.lpTrack.q?w.lpTrack.q:[];
+
+  // ── Main API ──
+
+  function lpTrack(action,data){
+    data=data||{};
+
+    if(action==="init"){
+      config.snippetKey=data.snippetKey||"";
+      config.testMode=!!data.testMode;
+
+      // On init, read URL params and persist if present
+      var params=readParams();
+      if(params){
+        persistAttribution(params);
+      }
+      return;
+    }
+
+    if(action==="conversion"){
+      // Prevent duplicate fires within a single page lifecycle (e.g. SPA re-render)
+      var dedupeKey=data.type||"custom";
+      if(firedConversions[dedupeKey]){
+        if(config.testMode)console.warn("[lpTrack] Conversion already fired for type:",dedupeKey);
+        return;
+      }
+      firedConversions[dedupeKey]=true;
+
+      var attr=getAttribution();
+
+      // If no local attribution (cross-domain scenario), send conversion
+      // with just the snippetKey so the server can attempt attribution
+      // by matching recent clicks for this destination.
+      if(!attr||!attr.clickId){
+        if(config.testMode){
+          console.warn("[lpTrack] No local attribution data found. Sending unattributed conversion for server-side matching.");
+        }
+      }
+
+      var payload={
+        snippetKey:config.snippetKey,
+        clickId:attr?attr.clickId:"",
+        pageId:attr?attr.pageId:"",
+        token:attr?attr.token:"",
+        ts:attr?attr.ts:"",
+        type:data.type||"custom",
+        conversionId:data.conversionId||"",
+        value:data.value!=null?String(data.value):"",
+        currency:data.currency||"",
+        metadata:data.metadata||{},
+        isTest:config.testMode
+      };
+
+      // Send conversion event
+      var url=API_URL+"/api/conversions/collect";
+      try{
+        if(navigator.sendBeacon){
+          navigator.sendBeacon(url,JSON.stringify(payload));
+        }else{
+          fetch(url,{
+            method:"POST",
+            body:JSON.stringify(payload),
+            headers:{"Content-Type":"application/json"},
+            keepalive:true
+          });
+        }
+      }catch(e){
+        if(config.testMode)console.error("[lpTrack] Failed to send conversion:",e);
+      }
+
+      if(config.testMode){
+        console.log("[lpTrack] Conversion sent:",payload);
+      }
+      return;
+    }
+
+    if(config.testMode){
+      console.warn("[lpTrack] Unknown action:",action);
+    }
+  }
+
+  // Replace queue stub with real function
+  w.lpTrack=lpTrack;
+
+  // Process any queued calls
+  for(var i=0;i<queue.length;i++){
+    lpTrack.apply(null,queue[i]);
+  }
+})(window,document);
